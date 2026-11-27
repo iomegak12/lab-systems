@@ -14,6 +14,8 @@
     Also verify the OTLP / Observability lab software installed by install-lab-software-otlp.ps1.
 .PARAMETER QuickTest
     Skip optional sub-tests (pip, npm, Docker hello-world) for a faster run.
+.PARAMETER SkipSsms
+    Skip the SQL Server Management Studio check entirely (it is not counted as a failure).
 .PARAMETER Detailed
     Export a full JSON report to the working directory after completion.
 .EXAMPLE
@@ -21,13 +23,15 @@
     .\installation-check.ps1 -Advanced
     .\installation-check.ps1 -Advanced -Detailed
     .\installation-check.ps1 -QuickTest
+    .\installation-check.ps1 -QuickTest -SkipSsms
     .\installation-check.ps1 -Otlp
 #>
 param(
     [switch]$Advanced  = $false,
     [switch]$Detailed  = $false,
     [switch]$QuickTest = $false,
-    [switch]$Otlp      = $false
+    [switch]$Otlp      = $false,
+    [switch]$SkipSsms  = $false
 )
 
 $ErrorActionPreference = "Continue"
@@ -410,58 +414,67 @@ if (-not $chromeFound) {
 Write-SectionHeader "Database Tools"
 
 # ── SQL Server Management Studio (always) ─────────────────────────────────────
-Write-Probing "SQL Server Management Studio (SSMS)"
+if ($SkipSsms) {
+    Write-Result "SQL Server Management Studio — skipped (-SkipSsms)" "SKIP"
+} else {
+    Write-Probing "SQL Server Management Studio (SSMS)"
 
-$ssmsPaths = @(
-    "${env:ProgramFiles(x86)}\Microsoft SQL Server Management Studio 20\Common7\IDE\Ssms.exe",
-    "${env:ProgramFiles(x86)}\Microsoft SQL Server Management Studio 19\Common7\IDE\Ssms.exe",
-    "${env:ProgramFiles}\Microsoft SQL Server Management Studio 20\Common7\IDE\Ssms.exe",
-    "${env:ProgramFiles}\Microsoft SQL Server Management Studio 19\Common7\IDE\Ssms.exe"
-)
-$ssmsRegPaths = @(
-    "HKLM:\SOFTWARE\Microsoft\SQL Server Management Studio",
-    "HKCU:\Software\Microsoft\SQL Server Management Studio"
-)
+    # SSMS 18-20 install to  ...\Microsoft SQL Server Management Studio NN\Common7\IDE\Ssms.exe
+    # SSMS 21+ (VS-installer based) install to ...\Microsoft SQL Server Management Studio NN\Release\Common7\IDE\SSMS.exe
+    # and can be relocated, so we also consult VS installer instances and the Uninstall registry.
+    $ssmsCandidates = [System.Collections.Generic.List[string]]::new()
 
-$ssmsFound = $false
-
-foreach ($regPath in $ssmsRegPaths) {
-    if (Test-Path $regPath) {
-        try {
-            $ssmsVersions = Get-ChildItem -Path $regPath -ErrorAction SilentlyContinue
-            if ($ssmsVersions) {
-                foreach ($exePath in $ssmsPaths) {
-                    if (Test-Path $exePath) {
-                        $ver = (Get-ItemProperty $exePath).VersionInfo.FileVersion
-                        Write-Result "SSMS  $ver" "PASS" $exePath
-                        $TestResults["SSMS"] = "PASS"
-                        $ssmsFound = $true
-                        break
-                    }
+    foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique) {
+        Get-ChildItem -Path $root -Directory -Filter "Microsoft SQL Server Management Studio*" -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $ssmsCandidates.Add((Join-Path $_.FullName "Common7\IDE\Ssms.exe"))
+                Get-ChildItem -Path $_.FullName -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                    $ssmsCandidates.Add((Join-Path $_.FullName "Common7\IDE\Ssms.exe"))
                 }
-
             }
-        }
-        catch { }
     }
-    if ($ssmsFound) { break }
-}
 
-if (-not $ssmsFound) {
-    foreach ($exePath in $ssmsPaths) {
-        if (Test-Path $exePath) {
-            $ver = (Get-ItemProperty $exePath).VersionInfo.FileVersion
-            Write-Result "SSMS  $ver" "PASS" $exePath
-            $TestResults["SSMS"] = "PASS"
-            $ssmsFound = $true
-            break
-        }
+    # VS installer instances (SSMS 21+ registers here, including custom install paths)
+    $vsInstances = Join-Path $env:ProgramData "Microsoft\VisualStudio\Packages\_Instances"
+    Get-ChildItem -Path $vsInstances -Filter state.json -Recurse -Depth 1 -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            $state = Get-Content $_.FullName -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($state.installationPath) { $ssmsCandidates.Add((Join-Path $state.installationPath "Common7\IDE\Ssms.exe")) }
+        } catch { }
     }
-}
 
-if (-not $ssmsFound) {
-    Write-Result "SQL Server Management Studio — not found" "FAIL" "Download: https://aka.ms/ssmsfullsetup"
-    $TestResults["SSMS"] = "FAIL"
+    # Uninstall registry entries
+    $uninstallKeys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+    Get-ItemProperty -Path $uninstallKeys -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -match "Management Studio" -and $_.InstallLocation } |
+        ForEach-Object {
+            $ssmsCandidates.Add((Join-Path $_.InstallLocation "Common7\IDE\Ssms.exe"))
+            $ssmsCandidates.Add((Join-Path $_.InstallLocation "Release\Common7\IDE\Ssms.exe"))
+        }
+
+    $ssmsExe = $ssmsCandidates |
+        Select-Object -Unique |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        ForEach-Object { Get-Item -LiteralPath $_ } |
+        Sort-Object { try { [version]$_.VersionInfo.FileVersion.Split(' ')[0] } catch { [version]"0.0" } } -Descending |
+        Select-Object -First 1
+
+    $ssmsFound = $false
+    if ($ssmsExe) {
+        $ver = $ssmsExe.VersionInfo.ProductVersion
+        if (-not $ver) { $ver = $ssmsExe.VersionInfo.FileVersion }
+        Write-Result "SSMS  $ver" "PASS" $ssmsExe.FullName
+        $TestResults["SSMS"] = "PASS"
+        $ssmsFound = $true
+    }
+
+    if (-not $ssmsFound) {
+        Write-Result "SQL Server Management Studio — not found" "FAIL" "Download: https://aka.ms/ssmsfullsetup"
+        $TestResults["SSMS"] = "FAIL"
+    }
 }
 
 Write-Host ""
